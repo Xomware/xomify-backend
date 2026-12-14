@@ -9,11 +9,11 @@ import aiohttp
 from datetime import datetime, timezone, timedelta
 
 from lambdas.common.logger import get_logger
-from lambdas.common.errors import WrappedError, SpotifyAPIError
+from lambdas.common.errors import WrappedError
 from lambdas.common.wrapped_helper import get_active_wrapped_users
 from lambdas.common.spotify import Spotify
 from lambdas.common.constants import USERS_TABLE_NAME, LOGO_BASE_64, BLACK_2025_BASE_64, WRAPPED_2026_LOGOS
-from lambdas.common.dynamo_helpers import update_table_item, save_monthly_wrap
+from lambdas.common.dynamo_helpers import update_table_item, save_monthly_wrap, get_user_wrap_by_month
 
 log = get_logger(__file__)
 
@@ -29,60 +29,70 @@ def get_last_month_key() -> str:
     return last_month.strftime('%Y-%m')
 
 
-async def aiohttp_wrapped_chron_job(event) -> list:
+USER_ATTEMPTS = 3
+USER_RETRY_DELAY_SECONDS = 60
+
+
+def _is_revoked(err: Exception) -> bool:
+    # Spotify refresh tokens expire 180 days after the user authorized, and a
+    # refresh does not extend them. Retrying can't help; the user must log in again.
+    return "invalid_grant" in str(err)
+
+
+async def aiohttp_wrapped_chron_job(event) -> tuple:
     """
-    Main entry point for the monthly wrapped cron job.
-    Processes all active users concurrently.
-    
-    Returns:
-        List of successfully processed user emails
+    Generate wrapped for every active user who has none yet for the month.
+
+    event["month"] ("YYYY-MM") backfills a specific month; the default is last
+    month. Users whose wrap is already saved are skipped, so re-invoking after a
+    partial failure only redoes the users that failed.
     """
-    log.info("=" * 50)
-    log.info("🎵 Starting Monthly Wrapped Cron Job")
-    log.info("=" * 50)
-    
-    # Get active users
-    wrapped_users = get_active_wrapped_users()
-    log.info(f"Found {len(wrapped_users)} active wrapped users")
-    
-    if not wrapped_users:
-        log.info("No active users to process")
-        return [], []
-    
-    # Get the month key for this run
-    month_key = get_last_month_key()
+    month_key = (event or {}).get("month") or get_last_month_key()
+    datetime.strptime(month_key, "%Y-%m")
     log.info(f"Processing wrapped for month: {month_key}")
-    
-    # Process users with connection pooling
+
+    users = [
+        u for u in get_active_wrapped_users()
+        if not get_user_wrap_by_month(u.get("email"), month_key)
+    ]
+    log.info(f"{len(users)} users still need a {month_key} wrap")
+
+    successes, failures = [], []
     connector = aiohttp.TCPConnector(limit=10)
     timeout = aiohttp.ClientTimeout(total=300)
-    
-    async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
-        tasks = [
-            process_wrapped_user(user, session, month_key) 
-            for user in wrapped_users
-        ]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-    
-    # Collect results
-    successes = []
-    failures = []
-    
-    for user, result in zip(wrapped_users, results):
-        email = user.get('email', 'unknown')
-        if isinstance(result, Exception):
-            log.error(f"❌ {email}: {result}")
-            failures.append({"email": email, "error": str(result)})
-        else:
-            log.info(f"✅ {email}: Complete")
-            successes.append(result)
-    
-    log.info("=" * 50)
-    log.info(f"🎵 Wrapped Cron Job Complete!")
-    log.info(f"   ✅ Success: {len(successes)}")
-    log.info(f"   ❌ Failed: {len(failures)}")
-    log.info("=" * 50)
 
+    async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+        for attempt in range(1, USER_ATTEMPTS + 1):
+            results = await asyncio.gather(
+                *(process_wrapped_user(u, session, month_key) for u in users),
+                return_exceptions=True,
+            )
+            retry = []
+            for user, result in zip(users, results):
+                email = user.get("email", "unknown")
+                if not isinstance(result, Exception):
+                    successes.append(result)
+                elif _is_revoked(result) or attempt == USER_ATTEMPTS:
+                    log.error(f"{email}: {result}")
+                    failures.append({"email": email, "error": str(result), "revoked": _is_revoked(result)})
+                else:
+                    log.warning(f"{email} failed attempt {attempt}, will retry: {result}")
+                    retry.append(user)
+            if not retry:
+                break
+            users = retry
+            await asyncio.sleep(USER_RETRY_DELAY_SECONDS)
+
+    log.info(f"Wrapped {month_key}: {len(successes)} ok, {len(failures)} failed")
+
+    # A revoked token is the user's to fix; anything else means a wrap we owed
+    # never got built, and the run must show red on the admin cron page.
+    broken = [f for f in failures if not f["revoked"]]
+    if broken:
+        raise WrappedError(
+            message=f"Wrapped {month_key} failed for {[f['email'] for f in broken]}",
+            function="aiohttp_wrapped_chron_job",
+        )
     return successes, failures
 
 
@@ -118,7 +128,7 @@ async def process_wrapped_user(user: dict, session: aiohttp.ClientSession, month
         
         # Initialize Spotify client
         spotify = Spotify(user, session)
-        await spotify.aiohttp_initialize_wrapped()
+        await spotify.aiohttp_initialize_wrapped(month_key)
         
         # Fetch all data concurrently
         log.info(f"[{email}] Fetching top tracks and artists...")

@@ -20,6 +20,16 @@ _rate_limited: asyncio.Event = None
 _rate_limited_loop: asyncio.AbstractEventLoop = None
 
 MAX_RETRIES = 3
+# Spotify's edge returns 5xx for transient outages ("503 Turnstile Unavailable"
+# killed the Dec 2026 Wrapped run). Only GET and PUT retry on these: a POST that
+# 5xx'd may still have created the playlist or added the tracks.
+TRANSIENT_STATUSES = {500, 502, 503, 504}
+
+
+async def _backoff(retry_count: int, url: str, status: int):
+    wait = 2 ** (retry_count + 1)
+    log.warning(f"Spotify {status} on {url}, retrying in {wait}s ({retry_count + 1}/{MAX_RETRIES})")
+    await asyncio.sleep(wait)
 
 
 def _get_rate_limit_event() -> asyncio.Event:
@@ -88,6 +98,10 @@ async def fetch_json(
                     endpoint=url
                 )
             
+            if resp.status in TRANSIENT_STATUSES and retry_count < MAX_RETRIES:
+                await _backoff(retry_count, url, resp.status)
+                return await fetch_json(session, url, headers, retry_count + 1)
+
             # Handle auth errors
             if resp.status == 401:
                 raise SpotifyAPIError(
@@ -270,6 +284,10 @@ async def put_json(
         await rate_event.wait()
 
         async with session.put(url, headers=headers, json=json) as resp:
+            if resp.status in TRANSIENT_STATUSES and retry_count < MAX_RETRIES:
+                await _backoff(retry_count, url, resp.status)
+                return await put_json(session, url, headers, json, retry_count + 1)
+
             if resp.status == 429:
                 retry_after = int(resp.headers.get('Retry-After', 1))
                 log.warning(f"Rate limited on PUT {url}. Waiting {retry_after}s...")
@@ -338,6 +356,10 @@ async def put_data(
         await rate_event.wait()
         
         async with session.put(url, data=data, headers=headers) as resp:
+            if resp.status in TRANSIENT_STATUSES and retry_count < MAX_RETRIES:
+                await _backoff(retry_count, url, resp.status)
+                return await put_data(session, url, data, headers, retry_count + 1)
+
             if resp.status == 429:
                 retry_after = int(resp.headers.get('Retry-After', 1))
                 log.warning(f"Rate limited on PUT {url}. Waiting {retry_after}s...")
