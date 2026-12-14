@@ -1,7 +1,7 @@
 import requests
 import asyncio
 import aiohttp
-from datetime import datetime, timedelta
+from datetime import datetime
 from lambdas.common.ssm_helpers import SPOTIFY_CLIENT_SECRET, SPOTIFY_CLIENT_ID
 from lambdas.common.track_list import TrackList
 from lambdas.common.artist_list import ArtistList
@@ -55,8 +55,8 @@ class Spotify:
                 'Content-Type': 'application/json'
             }
         
-    async def aiohttp_initialize_wrapped(self):
-        """Initialize client for wrapped cron job (top tracks/artists + playlists)."""
+    async def aiohttp_initialize_wrapped(self, month_key: str):
+        """Initialize client for the wrapped cron, naming playlists for month_key (YYYY-MM)."""
         try:
             self.access_token = await self.aiohttp_get_access_token()
             self.headers = {
@@ -74,8 +74,11 @@ class Spotify:
             self.top_artists_medium = ArtistList('medium_term', self.headers, self.aiohttp_session)
             self.top_artists_long = ArtistList('long_term', self.headers, self.aiohttp_session)
             
-            # Get date info for playlist naming
-            self.last_month, self.last_month_number, self.this_year = self.__get_last_month_data()
+            wrapped_month = datetime.strptime(month_key, "%Y-%m")
+            self.last_month = wrapped_month.strftime("%B")
+            self.last_month_number = wrapped_month.month
+            # The wrapped month's year, not today's: the Jan 1 run wraps December.
+            self.this_year = wrapped_month.strftime("%y")
             
             # Monthly playlist
             self.monthly_spotify_playlist = Playlist(
@@ -214,20 +217,26 @@ class Spotify:
                 'client_secret': self.client_secret,
             }
 
-            async with self.aiohttp_session.post(url, data=data) as response:
-                response_data = await response.json()
+            for attempt in range(3):
+                async with self.aiohttp_session.post(url, data=data) as response:
+                    status = response.status
+                    response_data = await response.json(content_type=None) if status < 500 else await response.text()
+                if status < 500 or attempt == 2:
+                    break
+                log.warning(f"Spotify token endpoint {status}, retrying...")
+                await asyncio.sleep(2 ** (attempt + 1))
 
-                if response.status != 200:
-                    raise Exception(f"Error refreshing token: {response_data}")
+            if status != 200:
+                raise Exception(f"Error refreshing token: {response_data}")
 
-                new_refresh = response_data.get('refresh_token')
-                if new_refresh and new_refresh != self.refresh_token:
-                    log.info("Spotify rotated refresh token — persisting new token")
-                    self.refresh_token = new_refresh
-                    self._persist_rotated_refresh_token(new_refresh)
+            new_refresh = response_data.get('refresh_token')
+            if new_refresh and new_refresh != self.refresh_token:
+                log.info("Spotify rotated refresh token — persisting new token")
+                self.refresh_token = new_refresh
+                self._persist_rotated_refresh_token(new_refresh)
 
-                log.info("Successfully retrieved spotify access token!")
-                return response_data['access_token']
+            log.info("Successfully retrieved spotify access token!")
+            return response_data['access_token']
 
         except Exception as err:
             log.error(f"AIOHTTP Get Spotify Access Token: {err}")
@@ -482,28 +491,3 @@ class Spotify:
             objects.extend([obj for obj in (data.get(kind) or []) if obj])
 
         return objects
-
-    def __get_last_month_data(self) -> tuple:
-        """
-        Get information about last month for playlist naming.
-        Returns: (month_name, month_number, two_digit_year)
-        """
-        try:
-            current_date = datetime.now()
-            
-            # Get first day of current month
-            first_of_current_month = current_date.replace(day=1)
-            
-            # Get last day of previous month
-            last_day_of_previous_month = first_of_current_month - timedelta(days=1)
-            
-            # Extract data
-            last_month_name = last_day_of_previous_month.strftime("%B")
-            last_month_number = last_day_of_previous_month.month
-            current_year = str(current_date.year)[2:]  # Two digit year
-
-            return last_month_name, last_month_number, current_year
-            
-        except Exception as err:
-            log.error(f"Get Last Month Data: {err}")
-            raise Exception(f"Get Last Month Data: {err}") from err
