@@ -317,7 +317,8 @@ async def put_json(
                     endpoint=url
                 )
 
-            return await resp.json()
+            # Change-details answers 200 with an empty body.
+            return await resp.json() if await resp.read() else {}
 
     except aiohttp.ClientError as err:
         log.error(f"AIOHTTP client error on PUT: {err}")
