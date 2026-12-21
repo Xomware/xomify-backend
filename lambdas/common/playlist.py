@@ -169,6 +169,11 @@ class Playlist:
             log.error(f"AIOHTTP Add Playlist Songs: {err}")
             raise Exception (f"AIOHTTP Add Playlist Songs: {err}") from err
 
+    async def aiohttp_update_details(self):
+        url = f"{self.BASE_URL}/playlists/{self.id}"
+        await put_json(self.aiohttp_session, url, headers=self.headers,
+                       json={"name": self.name, "description": self.description})
+
     # ------------------------
     # Replace Playlist Songs (atomic PUT + POST)
     # ------------------------

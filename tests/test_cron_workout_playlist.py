@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from lambdas.cron_workout_playlist import handler as job
@@ -35,35 +36,79 @@ def test_most_starred_first_then_first_starred():
     assert job.order_uris(["x", "y", "z"]) == ["x", "y", "z"]
 
 
-def _build(user, stars, uris):
-    playlist = MagicMock(id="new-id", aiohttp_build_playlist=AsyncMock(), aiohttp_replace_playlist_songs=AsyncMock())
+def _playlist():
+    return MagicMock(
+        id="new-id",
+        aiohttp_build_playlist=AsyncMock(),
+        aiohttp_replace_playlist_songs=AsyncMock(),
+        aiohttp_update_details=AsyncMock(),
+        aiohttp_add_playlist_image=AsyncMock(),
+    )
+
+
+def _build(user, stars, month=None, year=None):
+    playlist = _playlist()
     spotify = MagicMock(aiohttp_get_access_token=AsyncMock(return_value="tok"))
-    with patch.object(job, "fetch_starred", new=AsyncMock(return_value=stars)), \
-         patch.object(job, "resolve_uri", new=AsyncMock(side_effect=uris)), \
+    resolve = AsyncMock(side_effect=lambda _s, _h, star: f"spotify:track:{star['title']}")
+    with patch.object(job, "fetch_starred", new=AsyncMock(return_value=stars)) as fetch, \
+         patch.object(job, "resolve_uri", new=resolve), \
          patch.object(job, "Spotify", return_value=spotify), \
-         patch.object(job, "Playlist", return_value=playlist), \
+         patch.object(job, "Playlist", return_value=playlist) as cls, \
          patch.object(job, "update_table_item_field") as save:
-        count = asyncio.run(job.build_for_user(None, user, 2026))
-    return count, playlist, save
+        count = asyncio.run(job.build_for_user(None, user, month, year))
+    return count, playlist, cls, save, fetch
 
 
-def test_first_run_creates_playlist_and_saves_id():
-    count, playlist, save = _build(USER, [{"title": "a"}, {"title": "b"}], ["spotify:track:a", "spotify:track:b"])
+NOV = [
+    {"title": "a", "starred_at": "2026-10-30T10:00:00+00:00"},
+    {"title": "b", "starred_at": "2026-11-02T10:00:00+00:00"},
+    {"title": "c", "starred_at": "2026-11-20T10:00:00+00:00"},
+]
+
+
+def test_favorites_take_only_the_month_and_save_the_new_playlist():
+    count, playlist, cls, save, _ = _build(USER, NOV, month="2026-11")
     assert count == 2
-    playlist.aiohttp_build_playlist.assert_awaited_once()
-    save.assert_called_once_with(job.USERS_TABLE_NAME, "email", "a@x.com", "workoutPlaylist2026", "new-id")
+    assert playlist.aiohttp_build_playlist.await_args.args[0] == ["spotify:track:b", "spotify:track:c"]
+    assert cls.call_args.args[1] == "XomFit Gym Favorites"
+    assert "November 2026" in cls.call_args.args[2]
+    save.assert_called_once_with(job.USERS_TABLE_NAME, "email", "a@x.com", job.FAVORITES_FIELD, "new-id")
 
 
-def test_rerun_replaces_tracks_in_saved_playlist():
-    user = {**USER, "workoutPlaylist2026": "existing"}
-    _, playlist, save = _build(user, [{"title": "a"}], ["spotify:track:a"])
+def test_existing_favorites_get_new_name_cover_and_tracks():
+    user = {**USER, job.FAVORITES_FIELD: "existing"}
+    _, playlist, _, save, _ = _build(user, NOV, month="2026-11")
     playlist.set_id.assert_called_once_with("existing")
+    playlist.aiohttp_update_details.assert_awaited_once()
+    playlist.aiohttp_add_playlist_image.assert_awaited_once()
+    assert playlist.image
     playlist.aiohttp_replace_playlist_songs.assert_awaited_once()
     playlist.aiohttp_build_playlist.assert_not_called()
     save.assert_not_called()
 
 
-def test_user_without_stars_gets_no_playlist():
-    count, playlist, _ = _build(USER, [], [])
+def test_month_without_stars_leaves_favorites_alone():
+    count, playlist, _, _, _ = _build({**USER, job.FAVORITES_FIELD: "existing"}, NOV, month="2026-09")
     assert count == 0
-    playlist.aiohttp_build_playlist.assert_not_called()
+    playlist.aiohttp_replace_playlist_songs.assert_not_called()
+
+
+def test_breakdown_is_a_playlist_per_year():
+    count, playlist, cls, save, _ = _build(USER, NOV, year=2026)
+    assert count == 3
+    assert cls.call_args.args[1] == "XomFit 2026 Workout Breakdown"
+    save.assert_called_once_with(job.USERS_TABLE_NAME, "email", "a@x.com", "workoutPlaylist2026", "new-id")
+
+
+def test_january_run_builds_both_from_one_fetch():
+    count, _, cls, save, fetch = _build(USER, NOV, month="2026-11", year=2026)
+    assert count == 5
+    assert fetch.await_count == 1
+    assert [c.args[3] for c in save.call_args_list] == [job.FAVORITES_FIELD, "workoutPlaylist2026"]
+
+
+def test_cron_targets_previous_month_and_the_year_only_in_january():
+    assert job.targets({}, datetime(2027, 3, 1, tzinfo=timezone.utc)) == ("2027-02", None)
+    assert job.targets({}, datetime(2027, 1, 1, tzinfo=timezone.utc)) == ("2026-12", 2026)
+    assert job.targets({"year": "2026"}, datetime(2027, 3, 1, tzinfo=timezone.utc)) == (None, 2026)
+    assert job.targets({"month": "2026-11"}, datetime(2027, 3, 1, tzinfo=timezone.utc)) == ("2026-11", None)

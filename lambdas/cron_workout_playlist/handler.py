@@ -1,16 +1,17 @@
 """
-Cron: year-end XomFit workout playlist.
+Cron: XomFit workout playlists, built from the tracks a user starred on XomFit workouts.
 
-Builds "XomFit <year> Workouts" from the tracks a user starred on their XomFit
-workouts. Runs Jan 1 for the year just ended; invoke with {"year": 2026} to
-rebuild. The playlist id is saved on the user so a re-run replaces its tracks
-instead of creating a second playlist.
+- "XomFit Gym Favorites": one playlist per user; on the 1st its tracks are replaced
+  with the previous month's stars. A month without stars leaves it as it was.
+- "XomFit <year> Workout Breakdown": a new playlist each year, built on Jan 1.
+
+Invoke with {"month": "2026-11"} and/or {"year": 2026} to rebuild one by hand.
 """
 
 import asyncio
 import re
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
 import aiohttp
@@ -33,6 +34,8 @@ log = get_logger(__file__)
 HANDLER = "cron_workout_playlist"
 CRON_NAME = "workout-playlist"
 SPOTIFY_TRACK_ID = re.compile(r"track[:/]([A-Za-z0-9]{22})")
+FAVORITES_FIELD = "workoutFavoritesPlaylist"
+CREDIT = "Created by xomify.xomware.com"
 
 
 async def fetch_starred(session: aiohttp.ClientSession, email: str, year: int) -> list[dict]:
@@ -70,44 +73,65 @@ def order_uris(uris: list[str | None]) -> list[str]:
     return sorted(counts, key=lambda u: -counts[u])
 
 
-async def build_for_user(session: aiohttp.ClientSession, user: dict, year: int) -> int:
-    email = user["email"]
-    stars = await fetch_starred(session, email, year)
+async def sync_playlist(
+    session: aiohttp.ClientSession, user: dict, field: str, name: str, description: str,
+    image: str, stars: list[dict],
+) -> int:
+    """Create the playlist saved under `field`, or refresh its name, cover and tracks."""
     if not stars:
         return 0
 
-    spotify = Spotify(user, session)
-    token = await spotify.aiohttp_get_access_token()
+    token = await Spotify(user, session).aiohttp_get_access_token()
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-
     uris = order_uris([await resolve_uri(session, headers, s) for s in stars])
-    playlist = Playlist(
-        user["userId"],
-        f"XomFit {year} Workouts",
-        f"Every track you starred on a XomFit workout in {year} - Created by xomify.xomware.com",
-        headers,
-        session,
-    )
+    playlist = Playlist(user["userId"], name, description, headers, session)
 
-    field = f"workoutPlaylist{year}"
     if user.get(field):
         playlist.set_id(user[field])
         playlist.uri_list = uris
+        playlist.image = image
+        await playlist.aiohttp_update_details()
+        await playlist.aiohttp_add_playlist_image()
         await playlist.aiohttp_replace_playlist_songs()
     else:
-        await playlist.aiohttp_build_playlist(uris, cover(f"xomfit_workouts_{year}", "xomfit_workouts"))
-        update_table_item_field(USERS_TABLE_NAME, "email", email, field, playlist.id)
+        await playlist.aiohttp_build_playlist(uris, image)
+        update_table_item_field(USERS_TABLE_NAME, "email", user["email"], field, playlist.id)
 
-    log.info(f"[{email}] {len(stars)} stars -> {len(uris)} tracks in {playlist.name}")
+    log.info(f"[{user['email']}] {len(stars)} stars -> {len(uris)} tracks in {name}")
     return len(uris)
 
 
-async def run(year: int) -> dict:
+async def build_for_user(session: aiohttp.ClientSession, user: dict, month: str | None, year: int | None) -> int:
+    starred: dict[int, list[dict]] = {}
+
+    async def stars_in(y: int) -> list[dict]:
+        if y not in starred:
+            starred[y] = await fetch_starred(session, user["email"], y)
+        return starred[y]
+
+    count = 0
+    if month:
+        label = datetime.strptime(month, "%Y-%m").strftime("%B %Y")
+        stars = [s for s in await stars_in(int(month[:4])) if s["starred_at"].startswith(month)]
+        count += await sync_playlist(
+            session, user, FAVORITES_FIELD, "XomFit Gym Favorites",
+            f"Your starred gym tracks from {label} - {CREDIT}", cover("xomfit_workouts"), stars,
+        )
+    if year:
+        count += await sync_playlist(
+            session, user, f"workoutPlaylist{year}", f"XomFit {year} Workout Breakdown",
+            f"Every track you starred on a XomFit workout in {year} - {CREDIT}",
+            cover(f"xomfit_workouts_{year}", "xomfit_workouts"), await stars_in(year),
+        )
+    return count
+
+
+async def run(month: str | None, year: int | None) -> dict:
     built, failed = {}, {}
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=300)) as session:
         for user in get_active_wrapped_users():
             try:
-                count = await build_for_user(session, user, year)
+                count = await build_for_user(session, user, month, year)
             except Exception as err:
                 log.error(f"[{user['email']}] workout playlist failed: {err}")
                 failed[user["email"]] = str(err)
@@ -116,17 +140,24 @@ async def run(year: int) -> dict:
                 built[user["email"]] = count
 
     if failed and not built:
-        raise Exception(f"Workout playlist {year} failed for every user: {failed}")
-    return {"year": year, "built": built, "failed": failed}
+        raise Exception(f"Workout playlists failed for every user: {failed}")
+    return {"month": month, "year": year, "built": built, "failed": failed}
+
+
+def targets(event: dict, now: datetime) -> tuple[str | None, int | None]:
+    if "month" in event or "year" in event:
+        return event.get("month"), event.get("year") and int(event["year"])
+    previous = (now.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+    return previous, int(previous[:4]) if previous.endswith("-12") else None
 
 
 @handle_errors(HANDLER)
 def handler(event, context):
-    year = int((event or {}).get("year") or datetime.now(timezone.utc).year - 1)
+    month, year = targets(event or {}, datetime.now(timezone.utc))
     stats: dict = {}
 
     def _run():
-        result = asyncio.run(run(year))
+        result = asyncio.run(run(month, year))
         stats["items"] = len(result["built"])
         return success_response(result, is_api=False)
 
