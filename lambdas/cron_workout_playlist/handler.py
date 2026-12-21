@@ -17,7 +17,8 @@ import aiohttp
 
 from lambdas.common import ssm_helpers
 from lambdas.common.aiohttp_helper import fetch_json
-from lambdas.common.constants import LOGO_BASE_64, USERS_TABLE_NAME
+from lambdas.common.constants import USERS_TABLE_NAME
+from lambdas.common.covers import cover
 from lambdas.common.cron_runs_dynamo import record_cron_run
 from lambdas.common.dynamo_helpers import update_table_item_field
 from lambdas.common.errors import handle_errors
@@ -94,7 +95,7 @@ async def build_for_user(session: aiohttp.ClientSession, user: dict, year: int) 
         playlist.uri_list = uris
         await playlist.aiohttp_replace_playlist_songs()
     else:
-        await playlist.aiohttp_build_playlist(uris, LOGO_BASE_64)
+        await playlist.aiohttp_build_playlist(uris, cover(f"xomfit_workouts_{year}", "xomfit_workouts"))
         update_table_item_field(USERS_TABLE_NAME, "email", email, field, playlist.id)
 
     log.info(f"[{email}] {len(stars)} stars -> {len(uris)} tracks in {playlist.name}")

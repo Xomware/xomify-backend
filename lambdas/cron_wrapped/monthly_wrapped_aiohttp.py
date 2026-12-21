@@ -12,7 +12,8 @@ from lambdas.common.logger import get_logger
 from lambdas.common.errors import WrappedError
 from lambdas.common.wrapped_helper import get_active_wrapped_users
 from lambdas.common.spotify import Spotify
-from lambdas.common.constants import USERS_TABLE_NAME, LOGO_BASE_64, BLACK_2025_BASE_64, WRAPPED_2026_LOGOS
+from lambdas.common.constants import USERS_TABLE_NAME
+from lambdas.common.covers import cover
 from lambdas.common.dynamo_helpers import update_table_item, save_monthly_wrap, get_user_wrap_by_month
 
 log = get_logger(__file__)
@@ -144,16 +145,11 @@ async def process_wrapped_user(user: dict, session: aiohttp.ClientSession, month
         # Build playlists
         log.info(f"[{email}] Building playlists (month: {spotify.last_month_number})...")
         
-        # Select logo based on year/month
-        if spotify.this_year == "26":
-            playlist_logo = WRAPPED_2026_LOGOS.get(spotify.last_month_number, LOGO_BASE_64)
-        else:
-            playlist_logo = LOGO_BASE_64
-        
+        year = f"20{spotify.this_year}"
         playlist_tasks = [
             spotify.monthly_spotify_playlist.aiohttp_build_playlist(
                 spotify.top_tracks_short.track_uri_list,
-                playlist_logo
+                cover(f"wrapped_{year}_{spotify.last_month_number:02d}")
             )
         ]
         
@@ -163,7 +159,7 @@ async def process_wrapped_user(user: dict, session: aiohttp.ClientSession, month
             playlist_tasks.append(
                 spotify.first_half_of_year_spotify_playlist.aiohttp_build_playlist(
                     spotify.top_tracks_medium.track_uri_list,
-                    LOGO_BASE_64
+                    cover(f"first_half_{year}")
                 )
             )
         
@@ -173,7 +169,7 @@ async def process_wrapped_user(user: dict, session: aiohttp.ClientSession, month
             playlist_tasks.append(
                 spotify.full_year_spotify_playlist.aiohttp_build_playlist(
                     spotify.top_tracks_long.track_uri_list,
-                    BLACK_2025_BASE_64
+                    cover(f"full_year_{year}")
                 )
             )
         
